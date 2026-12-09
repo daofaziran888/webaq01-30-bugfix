@@ -2,9 +2,33 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  applyHandoverAction,
+  completeHandover,
+  findHandover,
+  syncDeviceAfterWithdraw,
+  syncDeviceCompletion,
+  syncDeviceForAssignment,
+} from '@/domain/handover'
+import { canCompleteMaintenance } from '@/domain/device'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+
+/** 设备侧「登记维护完成」：校验实际执行人，回写交班与设备台账，避免重复提交。 */
+function completeDeviceMaintenance(row: EntryRow, values: Record<string, string>): ActionResult {
+  const code = String(row['交班登记编号'] || '')
+  if (!code) {
+    return { ok: false, message: '该设备没有关联的班次交班，不能登记维护完成' }
+  }
+  const person = String(values['执行人'] || row['执行人'] || '').trim()
+  const permission = canCompleteMaintenance(row, person)
+  if (!permission.ok) return { ok: false, message: permission.message }
+  const result = completeHandover(code, person)
+  if (!result.ok) return { ok: false, message: result.message }
+  syncDeviceCompletion(code, person, String(row['设备编号'] || ''))
+  return { ok: true, message: `维护完成已登记：执行人 ${person}，归属交班 ${code}` }
+}
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -48,7 +72,7 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+export function runAction(key: string, id: number, action: string, values: Record<string, string> = {}): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
   if (!target) {
@@ -59,6 +83,25 @@ export function runAction(key: string, id: number, action: string): ActionResult
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
   }
+  const row = rows[index]
+
+  // 交班办理有独立的交接/撤回/改派事实，先交给领域处理器，避免通用状态机覆盖已接班依据。
+  if (key === 'handover') {
+    const handled = applyHandoverAction(row, action, values)
+    if (handled.handled) {
+      if (!handled.ok) return { ok: false, message: handled.message }
+      if (action === '确认交班') syncDeviceForAssignment(handled.row!, String(row['附注'] || ''))
+      if (action === '申请改派') syncDeviceForAssignment(handled.row!, String(row['附注'] || ''))
+      if (action === '撤回记录') syncDeviceAfterWithdraw(handled.row!, String(row['附注'] || ''))
+      return { ok: true, message: handled.message }
+    }
+  }
+
+  // 设备侧登记维护完成：只认已接受的实际执行人，完成后回写交班结果。
+  if (key === 'device' && (action === '登记维护完成' || action === '登记完成')) {
+    return completeDeviceMaintenance(row, values)
+  }
+
   const hold = meta.hold
   if (hold && action === hold.action) {
     const link = rows[index][hold.match_field]

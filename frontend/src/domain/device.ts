@@ -8,7 +8,7 @@ export const OPERATION_TERM = "登记设备"
 export const FIELDS = ["设备编号", "校准日期", "下次维护", "登记编号", "负责人", "生效版本", "附注"]
 export const REQUIRED_FIELDS = ["设备编号", "校准日期", "下次维护"]
 export const STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
-export const ACTION_RULES: Record<string, string> = {"登记设备": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
+export const ACTION_RULES: Record<string, string> = {"登记设备": "已确认", "登记维护完成": "已确认", "登记完成": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
 
 export function validate(values: Record<string, string>): string[] {
   return REQUIRED_FIELDS.filter((field) => !values[field]?.trim())
@@ -32,6 +32,33 @@ export function domainSnapshot(rows: EntryRow[]) {
 }
 
 // === 跨模块业务逻辑 ===
+
+/** 从设备台账回查维护归属的交班依据（历史登记号原样匹配）。 */
+export function getHandoverEvidenceForDevice(deviceRow: EntryRow): { code: string; history: string } {
+  const note = String(deviceRow['附注'] || '')
+  const matched = note.match(/HAND-[A-Za-z0-9-]+/)
+  return {
+    code: matched ? matched[0] : '',
+    history: String(deviceRow['确认历史'] || ''),
+  }
+}
+
+/** 设备是否允许当前办理人登记维护完成：只有已接受的实际执行人才有办理权限。 */
+export function canCompleteMaintenance(deviceRow: EntryRow, person: string): { ok: boolean; readOnly: boolean; message: string } {
+  const executor = String(deviceRow['执行人'] || '').trim()
+  const readOnlyPeople = String(deviceRow['只读人员'] || '')
+  const actor = person.trim()
+  if (readOnlyPeople.split('；').includes(actor)) {
+    return { ok: false, readOnly: true, message: `${actor} 仅为只读人员，改派后不能登记完成` }
+  }
+  if (!executor) {
+    return { ok: false, readOnly: false, message: '设备台账尚未关联实际执行人' }
+  }
+  if (actor !== executor) {
+    return { ok: false, readOnly: true, message: `${actor} 不是本次维护的实际执行人（${executor}），只有只读资格` }
+  }
+  return { ok: true, readOnly: false, message: '' }
+}
 
 /** 检查设备是否已过期未校准（消费者：device→自身时间计算） */
 export function isMaintenanceOverdue(deviceRow: EntryRow): boolean {

@@ -77,7 +77,7 @@
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-for="column in meta.fields" :key="column">{{ displayCell(row, column) }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -112,6 +112,37 @@
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
             {{ creating ? '提交中…' : '确认登记' }}
           </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="actionValues && pendingAction" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitActionValues">
+        <h3>{{ pendingAction.action }} · {{ pendingAction.row['登记编号'] || pendingAction.row.id }}</h3>
+        <p class="page-desc">办理信息会写入交班记录与设备台账，撤回理由与取证后续可回查。</p>
+        <label v-if="pendingAction.action === '撤回记录'" class="create-field">
+          <span>撤回理由</span>
+          <input v-model="actionValues['撤回理由']" data-testid="action-reason" placeholder="例如：原班调岗，申请重新交接" />
+        </label>
+        <label v-if="pendingAction.action === '申请改派'" class="create-field">
+          <span>改派接班人</span>
+          <input v-model="actionValues['改派接班人']" data-testid="action-reassign-to" placeholder="改派后的接班人员" />
+        </label>
+        <label v-if="pendingAction.action === '申请改派'" class="create-field">
+          <span>改派原因</span>
+          <input v-model="actionValues['理由']" data-testid="action-reassign-reason" placeholder="改派理由（保留在确认历史）" />
+        </label>
+        <label v-if="pendingAction.action === '确认交班'" class="create-field">
+          <span>现场取证编号</span>
+          <input v-model="actionValues['取证']" data-testid="action-evidence" placeholder="例如：PZ-T81-001（可留空）" />
+        </label>
+        <label v-if="pendingAction.action === '登记维护完成' || pendingAction.action === '登记完成'" class="create-field">
+          <span>实际执行人</span>
+          <input v-model="actionValues['执行人']" data-testid="action-executor" placeholder="必须与已接受的执行人一致" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionValues = null; pendingAction = null">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit">提交办理</button>
         </div>
       </form>
     </div>
@@ -166,6 +197,8 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossPanel = ref(false)
+const pendingAction = ref<{ action: string; row: EntryRow } | null>(null)
+const actionValues = ref<Record<string, string> | null>(null)
 
 // 跨模块关联
 const hasCrossModules = computed(() => {
@@ -340,19 +373,74 @@ async function submitCreate() {
 async function runActionWithSideEffect(action: string, row: EntryRow) {
   errorMessage.value = ''
   sideEffectNote.value = ''
+
+  // 需要补充办理信息的动作先收口录入（撤回理由 / 改派接班人 / 现场取证 / 执行人）。
+  if (needsActionValues(action) && !actionValues.value) {
+    pendingAction.value = { action, row }
+    actionValues.value = { 理由: '', 撤回理由: '', 改派接班人: '', 取证: '', 执行人: '' }
+    return
+  }
+
+  const values = actionValues.value ?? {}
+  const currentAction = pendingAction.value?.action ?? action
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), currentAction, values)
     if (!result.ok) throw new Error(result.message)
 
     // 执行跨模块副作用
-    const note = applyCrossModuleSideEffect(action, row)
+    const note = applyCrossModuleSideEffect(currentAction, row)
     if (note) sideEffectNote.value = note
 
+    actionValues.value = null
+    pendingAction.value = null
     await reload()
     if (showCrossPanel.value) buildCrossPanelData()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
+}
+
+async function submitActionValues() {
+  const target = pendingAction.value
+  if (!target) return
+  const values: Record<string, string> = {}
+  if (actionValues.value?.['理由']) {
+    values['撤回理由'] = actionValues.value['理由']
+    values['改派原因'] = actionValues.value['理由']
+  }
+  if (actionValues.value?.['撤回理由']) values['撤回理由'] = actionValues.value['撤回理由']
+  if (actionValues.value?.['改派接班人']) values['接班人员'] = actionValues.value['改派接班人']
+  if (actionValues.value?.['取证']) values['取证'] = actionValues.value['取证']
+  if (actionValues.value?.['执行人']) values['执行人'] = actionValues.value['执行人']
+  await runAction(target.action, target.row, values)
+}
+
+async function runAction(action: string, row: EntryRow, values: Record<string, string>) {
+  errorMessage.value = ''
+  sideEffectNote.value = ''
+  try {
+    const result = await applyAction(meta.key, Number(row.id), action, values)
+    if (!result.ok) throw new Error(result.message)
+    const note = applyCrossModuleSideEffect(action, row)
+    if (note) sideEffectNote.value = note
+    pendingAction.value = null
+    actionValues.value = null
+    await reload()
+    if (showCrossPanel.value) buildCrossPanelData()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
+function needsActionValues(action: string): boolean {
+  return ['撤回记录', '申请改派', '确认交班', '登记维护完成', '登记完成'].includes(action)
+}
+
+function displayCell(row: EntryRow, column: string): string {
+  const value = row[column]
+  if (value === undefined || value === null || value === '') return column === '确认历史' ? '—' : '—'
+  if (column === '确认历史') return String(value).split('；').join('\n')
+  return String(value)
 }
 
 function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
@@ -422,10 +510,16 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
     if (revertCount > 0) notes.push(`审核不通过，已撤回 ${revertCount} 条关联记录`)
   }
 
-  // 班次交班确认 → 生成巡检提醒
+  // 班次交班确认 → 生成巡检提醒；撤回后提示台账已同步
   if (props.moduleKey === 'handover' && action === '确认交班') {
     const { message } = generateHandoverPatrolReminder(row)
     notes.push(message)
+  }
+  if (props.moduleKey === 'handover' && action === '撤回记录') {
+    notes.push('交班撤回原因与接班历史已同步到设备台账')
+  }
+  if (props.moduleKey === 'device' && (action === '登记维护完成' || action === '登记完成')) {
+    notes.push('维护结果已回写交班记录，班次与设备清单同步更新')
   }
 
   return notes.join('；')
